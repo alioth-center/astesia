@@ -1,0 +1,14 @@
+{
+  "name": "astesia",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19" },
+  "scripts": {
+    "typecheck": "tsc",
+    "test": "node --test \"test/*.test.ts\""
+  },
+  "devDependencies": {
+    "@types/node": "22.19.21",
+    "typescript": "6.0.3"
+  }
+}
