@@ -1,4 +1,6 @@
-import { closeSync, fsyncSync, openSync, rmSync } from "node:fs";
+import { closeSync, fsyncSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { parseArgs } from "node:util";
 import { createIsolation, readModelConfig } from "./isolation.ts";
 import type { ModelConfig } from "./isolation.ts";
 import { failureReason, runPi } from "./pi-rpc.ts";
@@ -15,13 +17,34 @@ type CliInputs = {
 };
 
 function parseInputs(args: string[]): CliInputs {
-  // TODO(skeleton): parseInputs
-  throw new Error("TODO(skeleton): parseInputs");
+  const { values } = parseArgs({
+    args,
+    strict: true,
+    allowPositionals: false,
+    options: {
+      workspace: { type: "string" },
+      prompt: { type: "string" },
+      trace: { type: "string" },
+      "model-config": { type: "string" },
+      pi: { type: "string" },
+    },
+  });
+  const { workspace: workspaceArg, prompt, trace, "model-config": modelConfigPath, pi } = values;
+  if (!workspaceArg) throw new Error("missing required option --workspace");
+  if (!prompt) throw new Error("missing required option --prompt");
+  if (!trace) throw new Error("missing required option --trace");
+  if (!modelConfigPath) throw new Error("missing required option --model-config");
+  const workspace = resolve(workspaceArg);
+  if (!statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
+  const promptText = readFileSync(prompt, "utf8");
+  if (!promptText.trim()) throw new Error(`prompt file is empty: ${prompt}`);
+  return { workspace, promptText, modelConfigPath, tracePath: resolve(trace), piPath: pi ? resolve(pi) : "pi" };
 }
 
 function writeDiagnostic(message: string, apiKey?: string): void {
-  // TODO(skeleton): writeDiagnostic
-  throw new Error("TODO(skeleton): writeDiagnostic");
+  const redacted = apiKey ? message.replaceAll(apiKey, "***") : message;
+  const lines = redacted.replace(/\r?\n$/, "").split(/\r?\n/);
+  process.stderr.write(lines.map((line) => `pi-driver: ${line}\n`).join(""));
 }
 
 async function main(): Promise<0 | 1 | 2> {
