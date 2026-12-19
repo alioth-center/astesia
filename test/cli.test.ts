@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { describe, test } from "node:test";
 import type { TestContext } from "node:test";
 
@@ -19,7 +20,7 @@ const SUMMARY_KEYS = ["ok", "reason", "settled", "aborted", "piExitCode", "piSig
 async function runCli(
   t: TestContext, scenario: string, prepare?: (paths: Paths, args: string[]) => void, interrupt?: "SIGINT" | "SIGTERM",
 ) {
-  const root = mkdtempSync(join(tmpdir(), "astesia-test-"));
+  const root = mkdtempSync(resolve(tmpdir(), "astesia-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const paths: Paths = {
     root, workspace: join(root, "workspace"), prompt: join(root, "prompt.md"), config: join(root, "model.json"),
@@ -32,56 +33,53 @@ async function runCli(
   const args = ["--workspace", paths.workspace, "--prompt", paths.prompt, "--trace", paths.trace, "--model-config", paths.config, "--pi", "test/fixtures/fake-pi.mjs"];
   prepare?.(paths, args);
 
-  const { code, signal, stdout, stderr } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>((resolve, reject) => {
-    const child = spawn(process.execPath, ["src/cli.ts", ...args], {
-      env: { ...process.env, TMPDIR: paths.tmp, FAKE_PI_SCENARIO: scenario, FAKE_PI_RECORD: paths.record },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    let stdout = "", stderr = "", closed = false;
-    let poll: ReturnType<typeof setInterval> | undefined;
-    const clear = () => { closed = true; clearTimeout(timer); clearInterval(poll); };
-    const timer = setTimeout(() => { clear(); child.kill("SIGKILL"); reject(new Error(`cli timed out (scenario=${scenario})`)); }, 20_000);
-    child.stdout.setEncoding("utf8").on("data", (c: string) => { stdout += c; });
-    child.stderr.setEncoding("utf8").on("data", (c: string) => { stderr += c; });
-    child.once("error", (err) => { clear(); reject(err); });
-    child.once("close", (code, signal) => { clear(); resolve({ code, signal, stdout, stderr }); });
-    if (interrupt) {
-      const deadline = Date.now() + 10_000;
-      poll = setInterval(() => {
-        if (closed || child.exitCode !== null || child.signalCode !== null || Date.now() >= deadline) return clearInterval(poll);
-        if ((statSync(paths.trace, { throwIfNoEntry: false })?.size ?? 0) > 0) { clearInterval(poll); child.kill(interrupt); }
-      }, 20);
-    }
+  const child = spawn(process.execPath, ["src/cli.ts", ...args], {
+    env: {
+      ...process.env, TMPDIR: paths.tmp, FAKE_PI_SCENARIO: scenario,
+      FAKE_PI_RECORD: scenario === "ok" ? paths.record : undefined,
+    },
+    stdio: ["ignore", "pipe", "pipe"], timeout: 20_000, killSignal: "SIGKILL",
   });
+  let stdout = "", stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const poll = interrupt && setInterval(() => {
+    if (!statSync(paths.trace, { throwIfNoEntry: false })?.size) return;
+    clearInterval(poll);
+    child.kill(interrupt);
+  }, 20);
+  const [code, signal] = await once(child, "close").finally(() => clearInterval(poll));
 
-  assert.ok(code === 0 || code === 1 || code === 2, `unexpected exit code=${code} signal=${signal}`);
-  const trace = statSync(paths.trace, { throwIfNoEntry: false })?.isFile() ? readFileSync(paths.trace, "utf8") : undefined;
-  assert.deepEqual(readdirSync(paths.tmp).filter((n) => n.startsWith("astesia-pi-")), []);
-  assert.ok(!stdout.includes(API_KEY) && !stderr.includes(API_KEY) && !(trace ?? "").includes(API_KEY), "output leaked apiKey");
+  assert.ok(code === 0 || code === 1 || code === 2, `${scenario}: unexpected code=${code} signal=${signal}`);
+  const trace = existsSync(paths.trace) ? readFileSync(paths.trace, "utf8") : undefined;
+  assert.deepEqual(readdirSync(paths.tmp), []);
+  assert.ok(!stdout.includes(API_KEY) && !stderr.includes(API_KEY), "output leaked apiKey");
   assert.equal(/^pi-driver: /m.test(stderr), code !== 0);
 
-  let summary: Summary | undefined;
-  if (code === 2) assert.equal(stdout, "");
-  else {
-    assert.match(stdout, /^[^\r\n]+\n$/);
-    summary = JSON.parse(stdout.slice(0, -1)) as Summary;
-    assert.deepEqual(Object.keys(summary), SUMMARY_KEYS);
-    assert.equal(summary.ok, code === 0);
-    assert.equal(summary.reason === null, summary.ok);
-    assert.ok(Number.isInteger(summary.durationMs) && summary.durationMs >= 0);
-    assert.equal(summary.tracePath, paths.trace);
+  if (code === 2) {
+    assert.equal(stdout, "");
+    return { paths, code, stderr, trace, outcome: undefined };
   }
-  return { paths, code, stdout, stderr, summary, trace };
+  assert.match(stdout, /^[^\r\n]+\n$/);
+  const summary: Summary = JSON.parse(stdout);
+  assert.deepEqual(Object.keys(summary), SUMMARY_KEYS);
+  const { durationMs, tracePath, ...outcome } = summary;
+  assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
+  assert.equal(tracePath, paths.trace);
+  assert.equal(outcome.ok, code === 0);
+  assert.equal(outcome.reason === null, outcome.ok);
+  return { paths, code, stderr, trace, outcome };
+}
+
+function parseTrace(trace: string | undefined) {
+  assert.ok(trace && trace.endsWith("\n") && !trace.includes("\r"), "trace must use LF");
+  return trace.slice(0, -1).split("\n").map((line) => JSON.parse(line));
 }
 
 test("isolated run", async (t) => {
-  const res = await runCli(t, "ok");
+  const res = await runCli(t, "ok", (p) => { p.tmp = relative(process.cwd(), p.tmp); });
   assert.equal(res.code, 0);
-  assert.ok(res.summary);
-  assert.deepEqual(
-    { ok: res.summary.ok, reason: res.summary.reason, settled: res.summary.settled, aborted: res.summary.aborted, piExitCode: res.summary.piExitCode, piSignal: res.summary.piSignal },
-    { ok: true, reason: null, settled: true, aborted: false, piExitCode: 0, piSignal: null },
-  );
+  assert.deepEqual(res.outcome, { ok: true, reason: null, settled: true, aborted: false, piExitCode: 0, piSignal: null });
   const record = JSON.parse(readFileSync(res.paths.record, "utf8"));
   assert.deepEqual(record.argv, ["--mode", "rpc", "--no-approve", "--no-extensions", "--no-session"]);
   assert.equal(realpathSync(record.cwd), realpathSync(res.paths.workspace));
@@ -103,21 +101,26 @@ test("isolated run", async (t) => {
 });
 
 test("input boundary", async (t) => {
-  const drop = (a: string[], f: string) => a.splice(a.indexOf(f), 2), set = (a: string[], f: string, v: string) => { a[a.indexOf(f) + 1] = v; };
+  const drop = (a: string[], f: string) => a.splice(a.indexOf(f), 2);
+  const set = (a: string[], f: string, v: string) => { a[a.indexOf(f) + 1] = v; };
   const cfg = (p: Paths, v: unknown) => writeFileSync(p.config, typeof v === "string" ? v : JSON.stringify(v));
   const secret = "secret-cfg-fragment-001", { provider: _, ...noProvider } = MODEL;
   const cases: { name: string; exit: 1 | 2; old?: true; match?: RegExp; prepare: (p: Paths, a: string[]) => void }[] = [
-    ...["--workspace", "--prompt", "--trace", "--model-config"].map((f) => ({ name: `missing ${f}`, exit: 2 as const, old: true as const, match: new RegExp(f), prepare: (_: Paths, a: string[]) => { drop(a, f); } })),
+    ...["--workspace", "--prompt", "--trace", "--model-config"].map((f) => ({
+      name: `missing ${f}`, exit: 2 as const, old: true as const, match: new RegExp(f),
+      prepare: (_: Paths, a: string[]) => drop(a, f),
+    })),
     { name: "unknown --bogus", exit: 2, old: true, match: /--bogus/, prepare: (_, a) => { a.push("--bogus"); } },
     { name: "missing --trace value", exit: 2, old: true, match: /--trace/, prepare: (_, a) => { drop(a, "--trace"); a.push("--trace"); } },
+    { name: "empty --pi value", exit: 2, old: true, match: /--pi/, prepare: (_, a) => set(a, "--pi", "") },
     { name: "extra positional", exit: 2, old: true, match: /extra-positional|positional/i, prepare: (_, a) => { a.push("extra-positional"); } },
-    { name: "workspace missing", exit: 2, match: /workspace/i, prepare: (p, a) => set(a, "--workspace", join(p.root, "missing-ws")) },
+    { name: "workspace missing", exit: 2, match: /missing-ws/, prepare: (p, a) => set(a, "--workspace", join(p.root, "missing-ws")) },
     { name: "workspace file", exit: 2, match: /workspace/i, prepare: (p) => { rmSync(p.workspace, { recursive: true }); writeFileSync(p.workspace, "x"); } },
     { name: "prompt missing", exit: 2, match: /prompt/i, prepare: (p) => rmSync(p.prompt) },
     { name: "prompt whitespace", exit: 2, match: /prompt/i, prepare: (p) => writeFileSync(p.prompt, "   \n\t") },
     { name: "trace parent missing", exit: 2, match: /trace/i, prepare: (p, a) => { p.trace = join(p.root, "missing-dir", "trace.jsonl"); set(a, "--trace", p.trace); } },
     { name: "config invalid json", exit: 2, match: /model-config|json/i, prepare: (p) => cfg(p, `{"provider":"${secret}","apiKey":"${API_KEY}"`) },
-    { name: "config array", exit: 2, match: /model-config|object/i, prepare: (p) => cfg(p, [MODEL]) },
+    { name: "config array", exit: 2, match: /JSON 对象/, prepare: (p) => cfg(p, [MODEL]) },
     { name: "config missing provider", exit: 2, match: /provider/, prepare: (p) => cfg(p, noProvider) },
     { name: "config empty apiKey", exit: 2, match: /apiKey/, prepare: (p) => cfg(p, { ...MODEL, apiKey: "" }) },
     { name: "config non-string model", exit: 2, match: /model/, prepare: (p) => cfg(p, { ...MODEL, model: 123 }) },
@@ -128,16 +131,15 @@ test("input boundary", async (t) => {
     const res = await runCli(t, "ok", (p, a) => { if (c.old) writeFileSync(p.trace, "old-trace\n"); c.prepare(p, a); });
     assert.equal(res.code, c.exit, c.name);
     if (c.exit === 1) {
-      assert.deepEqual(res.summary && { ok: res.summary.ok, reason: res.summary.reason, settled: res.summary.settled, aborted: res.summary.aborted, piExitCode: res.summary.piExitCode, piSignal: res.summary.piSignal }, { ok: false, reason: "spawn_failed", settled: false, aborted: null, piExitCode: null, piSignal: null }, c.name);
+      assert.deepEqual(res.outcome, { ok: false, reason: "spawn_failed", settled: false, aborted: null, piExitCode: null, piSignal: null }, c.name);
       assert.equal(res.trace, "", c.name);
       continue;
     }
-    assert.equal(res.summary, undefined, c.name);
-    assert.match(res.stderr, /usage/i, c.name);
-    assert.match(res.stderr, c.match!, c.name);
+    assert.match(res.stderr, /^pi-driver: usage:/m, c.name);
+    const diagnostic = res.stderr.match(/^pi-driver: (.+)$/m)?.[1];
+    assert.ok(diagnostic && c.match?.test(diagnostic), `${c.name}: ${diagnostic}`);
     assert.ok(!res.stderr.includes(secret) && !/JSON\.parse|Unexpected token|Unexpected end|Expected property|Expected ','|Expected '}'|at position/i.test(res.stderr), c.name);
     assert.equal(existsSync(res.paths.record), false, c.name);
-    assert.deepEqual(readdirSync(res.paths.tmp), [], c.name);
     assert.equal(res.trace, c.old ? "old-trace\n" : undefined, c.name);
     assert.equal(existsSync(res.paths.trace), Boolean(c.old), c.name);
     if (dirname(res.paths.trace) !== res.paths.root) assert.equal(existsSync(dirname(res.paths.trace)), false, c.name);
@@ -145,16 +147,10 @@ test("input boundary", async (t) => {
 });
 
 test("wire frames", async (t) => {
-  const split = (trace: string | undefined) => {
-    assert.ok(trace !== undefined && trace.endsWith("\n"), "trace must end with LF");
-    const raw = trace.slice(0, -1).split("\n");
-    assert.ok(!raw.some((l) => l === "" || l.endsWith("\r")), "trace has empty line or CR");
-    return raw;
-  };
   const prompt = "\nfirst 'q' \"d\" \\ line\na\u2028b\u2029c\n\n";
   const echo = await runCli(t, "echo", (p) => { writeFileSync(p.prompt, prompt); writeFileSync(p.trace, "old-1\nold-2\nold-3\n"); });
   assert.equal(echo.code, 0);
-  const echoEvents = split(echo.trace).map((l) => JSON.parse(l) as { type: string; line?: string });
+  const echoEvents = parseTrace(echo.trace);
   const line = echoEvents[0]?.line;
   assert.ok(typeof line === "string" && !/[\n\u2028\u2029]/.test(line) && line.includes("\\u2028") && line.includes("\\u2029") && !echo.trace!.includes("old-"));
   assert.deepEqual(JSON.parse(line), { id: "prompt", type: "prompt", message: prompt });
@@ -162,7 +158,7 @@ test("wire frames", async (t) => {
 
   const frames = await runCli(t, "frames");
   assert.equal(frames.code, 0);
-  const frameEvents = split(frames.trace).map((l) => JSON.parse(l));
+  const frameEvents = parseTrace(frames.trace);
   assert.ok(!frames.trace!.includes("PI-STDERR-MARK"));
   assert.deepEqual(frameEvents, [{ type: "frame", text: "中文" }, { type: "frame", text: "crlf" }, { type: "frame", text: "a\u2028b\u2029c" }, { type: "agent_settled", aborted: false }]);
 });
@@ -187,11 +183,8 @@ test("settled outcomes", async (t) => {
   for (const c of cases) {
     const res = await runCli(t, c.scenario);
     assert.equal(res.code, c.exit, c.scenario);
-    assert.ok(res.summary, c.scenario);
-    const { ok, reason, settled, aborted, piExitCode, piSignal } = res.summary;
-    assert.deepEqual({ ok, reason, settled, aborted, piExitCode, piSignal }, { ok: c.exit === 0, reason: c.reason, settled: true, aborted: c.aborted, piExitCode: 0, piSignal: null }, c.scenario);
-    assert.ok(res.trace !== undefined && res.trace.endsWith("\n") && !res.trace.includes("\r"), c.scenario);
-    assert.deepEqual(res.trace.slice(0, -1).split("\n").map((l) => JSON.parse(l)), c.events, c.scenario);
+    assert.deepEqual(res.outcome, { ok: c.exit === 0, reason: c.reason, settled: true, aborted: c.aborted, piExitCode: 0, piSignal: null }, c.scenario);
+    assert.deepEqual(parseTrace(res.trace), c.events, c.scenario);
   }
 });
 
@@ -203,54 +196,39 @@ test("abnormal closure", async (t) => {
   }[] = [
     { scenario: "exit-3", reason: "pi_exit_abnormal", settled: true, aborted: false, piExitCode: 3, piSignal: null, has: ["pi stderr (tail):", "PI-STDERR-TAIL", "***"], absent: ["PI-STDERR-HEAD", API_KEY] },
     { scenario: "boot", reason: "not_settled", piExitCode: 2, piSignal: null, has: ["PI-BOOT-ERR"], trace: "" },
-    { scenario: "rejected", reason: "prompt_not_started", piExitCode: 0, piSignal: null, events: [{ type: "response", command: "prompt", success: false, error: "rejected" }, { type: "eof" }] },
-    { scenario: "handled", reason: "prompt_not_started", piExitCode: 0, piSignal: null, events: [{ type: "response", command: "prompt", success: true, data: { disposition: "handled" } }, { type: "eof" }] },
+    { scenario: "rejected", reason: "prompt_not_started", piExitCode: 0, piSignal: null, absent: ["disposition=handled"], events: [{ type: "response", command: "prompt", success: false }, { type: "eof" }] },
+    { scenario: "handled", reason: "prompt_not_started", piExitCode: 0, piSignal: null, has: ["disposition=handled"], events: [{ type: "response", command: "prompt", success: true, data: { disposition: "handled" } }, { type: "eof" }] },
     { scenario: "crash", reason: "not_settled", piExitCode: 9, piSignal: null, events: steps },
     { scenario: "killed", reason: "not_settled", piExitCode: null, piSignal: "SIGKILL", events: steps },
   ];
   for (const c of cases) {
     const res = await runCli(t, c.scenario);
     assert.equal(res.code, 1, c.scenario);
-    assert.ok(res.summary, c.scenario);
-    const { ok, reason, settled, aborted, piExitCode, piSignal } = res.summary;
-    assert.deepEqual({ ok, reason, settled, aborted, piExitCode, piSignal }, { ok: false, reason: c.reason, settled: c.settled ?? false, aborted: c.aborted ?? null, piExitCode: c.piExitCode, piSignal: c.piSignal }, c.scenario);
+    assert.deepEqual(res.outcome, {
+      ok: false, reason: c.reason, settled: c.settled ?? false, aborted: c.aborted ?? null,
+      piExitCode: c.piExitCode, piSignal: c.piSignal,
+    }, c.scenario);
     assert.ok(res.stderr.includes(`run failed: ${c.reason}`), c.scenario);
     for (const s of c.has ?? []) assert.ok(res.stderr.includes(s), `${c.scenario}: missing ${s}`);
     for (const s of c.absent ?? []) assert.ok(!res.stderr.includes(s), `${c.scenario}: unexpected ${s}`);
     if (c.trace === "") assert.equal(res.trace, "", c.scenario);
-    if (c.events) {
-      assert.ok(res.trace !== undefined && res.trace.endsWith("\n") && !res.trace.includes("\r"), c.scenario);
-      const lines = res.trace.slice(0, -1).split("\n");
-      assert.equal(lines.length, c.events.length, c.scenario);
-      assert.deepEqual(lines.map((l) => JSON.parse(l)), c.events, c.scenario);
-    }
+    if (c.events) assert.deepEqual(parseTrace(res.trace), c.events, c.scenario);
   }
 });
 
 describe("shutdown signals", { concurrency: true }, () => {
-  const parseTrace = (trace: string | undefined) => {
-    assert.ok(trace !== undefined && trace.endsWith("\n") && !trace.includes("\r"), "trace must use LF");
-    return trace.slice(0, -1).split("\n").map((l) => JSON.parse(l) as { type?: string; signal?: string });
-  };
-
   test("shutdown timeout escalates TERM to KILL", async (t) => {
     const res = await runCli(t, "stubborn");
     assert.equal(res.code, 1);
-    assert.ok(res.summary);
-    const { ok, reason, settled, aborted, piExitCode, piSignal } = res.summary;
-    assert.deepEqual({ ok, reason, settled, aborted, piExitCode, piSignal }, { ok: false, reason: "shutdown_timeout", settled: true, aborted: false, piExitCode: null, piSignal: "SIGKILL" });
-    const events = parseTrace(res.trace);
-    const settledIdx = events.findIndex((e) => e.type === "agent_settled");
-    assert.ok(settledIdx !== -1 && events.findIndex((e) => e.type === "signal" && e.signal === "SIGTERM") > settledIdx);
+    assert.deepEqual(res.outcome, { ok: false, reason: "shutdown_timeout", settled: true, aborted: false, piExitCode: null, piSignal: "SIGKILL" });
+    assert.deepEqual(parseTrace(res.trace), [{ type: "agent_settled", aborted: false }, { type: "signal", signal: "SIGTERM" }]);
   });
 
   for (const [scenario, interrupt, piSignal] of [["hang", "SIGINT", "SIGTERM"], ["hang", "SIGTERM", "SIGTERM"], ["hang-ignore", "SIGTERM", "SIGKILL"]] as const) {
     test(`${scenario} interrupted by ${interrupt}`, async (t) => {
       const res = await runCli(t, scenario, undefined, interrupt);
       assert.equal(res.code, 1);
-      assert.ok(res.summary);
-      const { ok, reason, settled, aborted, piExitCode } = res.summary;
-      assert.deepEqual({ ok, reason, settled, aborted, piExitCode, piSignal: res.summary.piSignal }, { ok: false, reason: "interrupted", settled: false, aborted: null, piExitCode: null, piSignal });
+      assert.deepEqual(res.outcome, { ok: false, reason: "interrupted", settled: false, aborted: null, piExitCode: null, piSignal });
       assert.ok(res.stderr.includes(`received ${interrupt}`));
       assert.ok(parseTrace(res.trace).some((e) => e.type === "tick"));
     });

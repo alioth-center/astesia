@@ -102,20 +102,18 @@ export async function runPi(options: RunPiOptions): Promise<PiRunResult> {
   const handleLine = (line: string) => {
     writeSync(traceFd, line + "\n");
     let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return;
-    }
+    try { parsed = JSON.parse(line); } catch { return; }
     if (!parsed || typeof parsed !== "object") return;
     const event = parsed as {
       type?: unknown; command?: unknown; success?: unknown; error?: unknown; aborted?: unknown;
       data?: { disposition?: unknown } | null; message?: { role?: unknown; stopReason?: unknown } | null;
     };
     if (event.type === "response" && event.command === "prompt") {
-      if (event.success !== true || event.data?.disposition === "handled") {
+      const handled = event.data?.disposition === "handled";
+      if (event.success !== true || handled) {
         result.promptNotStarted = true;
-        result.detail = typeof event.error === "string" && event.error.length > 0 ? event.error : "disposition=handled";
+        if (typeof event.error === "string" && event.error) result.detail = event.error;
+        else if (handled) result.detail = "disposition=handled";
         closeStdin();
       }
     } else if (event.type === "message_end" && event.message?.role === "assistant") {

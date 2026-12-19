@@ -34,6 +34,7 @@ function parseInputs(args: string[]): CliInputs {
   if (!prompt) throw new Error("missing required option --prompt");
   if (!trace) throw new Error("missing required option --trace");
   if (!modelConfigPath) throw new Error("missing required option --model-config");
+  if (pi === "") throw new Error("missing value for --pi");
   const workspace = resolve(workspaceArg);
   if (!statSync(workspace).isDirectory()) throw new Error(`workspace is not a directory: ${workspace}`);
   const promptText = readFileSync(prompt, "utf8");

@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 export type ModelConfig = {
   provider: string;
@@ -30,7 +30,7 @@ export function createIsolation(config: ModelConfig): { root: string; env: NodeJ
   const { provider, model, baseUrl, api, apiKey } = config;
   const models = { providers: { [provider]: { baseUrl, api, apiKey, models: [{ id: model }] } } };
   const settings = { defaultProvider: provider, defaultModel: model, enableInstallTelemetry: false };
-  const root = mkdtempSync(join(tmpdir(), "astesia-pi-"));
+  const root = mkdtempSync(resolve(tmpdir(), "astesia-pi-"));
   const agentDir = join(root, "agent"), tmpDir = join(root, "tmp");
   try {
     mkdirSync(agentDir, { mode: 0o700 });
