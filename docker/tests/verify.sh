@@ -225,7 +225,66 @@ check AC-7 'pi rpc get_state succeeds without forbidden errors' drun "$image" sh
     if (!ok) { console.error("missing valid get_state success line"); process.exit(1); }
 '
 
-# TODO(skeleton): M1 - add DRIVER-1 and DRIVER-2 offline smoke checks
+for user in node 1001:1001; do
+    check DRIVER-1 "bundled driver is read-only ($user)" drun --user "$user" "$image" sh -c '
+        bin=$(command -v astesia-driver) || exit 1
+        [ "$bin" = /usr/local/bin/astesia-driver ] || { printf "bin=%s\n" "$bin"; exit 1; }
+        top=$(LC_ALL=C ls -A /opt/astesia) || exit 1
+        [ "$top" = "$(printf "package.json\nsrc")" ] || { printf "top:\n%s\n" "$top"; exit 1; }
+        src=$(LC_ALL=C ls -A /opt/astesia/src) || exit 1
+        [ "$src" = "$(printf "cli.ts\nisolation.ts\npi-rpc.ts")" ] || { printf "src:\n%s\n" "$src"; exit 1; }
+        writable=$(find /opt/astesia /usr/local/bin/astesia-driver -writable) || exit 1
+        [ -z "$writable" ] || { printf "writable:\n%s\n" "$writable"; exit 1; }
+    '
+    for entry in astesia-driver 'node /opt/astesia/src/cli.ts'; do
+        check DRIVER-2 "driver runs offline ($user, $entry)" drun --user "$user" -e FAKE_PI_SCENARIO=ok \
+            -v "$workspace_vol:/workspace:ro" -v "$task_vol:/opt/task:ro" -v "$out_vol:/out" \
+            "$image" sh -c '
+            pattern=$2; validator=$3; set -- $1
+            uid=$(id -u) || exit 1
+            trace="/out/driver-$uid.jsonl"
+            m_out="$TMPDIR/missing.out"; m_err="$TMPDIR/missing.err"
+            out="$TMPDIR/run.out"; err="$TMPDIR/run.err"
+            "$@" >"$m_out" 2>"$m_err"; rc=$?
+            [ "$rc" -eq 2 ] || { printf "missing-args rc=%s\n" "$rc"; exit 1; }
+            [ ! -s "$m_out" ] || { echo "missing-args stdout not empty"; exit 1; }
+            grep -qF "usage:" "$m_err" || { echo "missing-args stderr missing usage:"; exit 1; }
+            rm -f "$trace" || exit 1
+            "$@" --workspace /workspace --prompt /opt/task/prompt.txt --trace "$trace" \
+                --model-config /opt/task/model-config.json --pi /opt/task/fake-pi.mjs \
+                >"$out" 2>"$err"; rc=$?
+            [ "$rc" -eq 0 ] || { printf "driver rc=%s\n" "$rc"; exit 1; }
+            node -e "$validator" "$out" "$err" "$trace" "$pattern" || exit 1
+            leftover=$(find /var/tmp/pi -maxdepth 1 -name "astesia-pi-*") || exit 1
+            [ -z "$leftover" ] || { printf "leftover:\n%s\n" "$leftover"; exit 1; }
+            ws=$(ls -A /workspace) || exit 1
+            [ -z "$ws" ] || { printf "workspace not empty:\n%s\n" "$ws"; exit 1; }
+        ' sh "$entry" "$forbidden" '
+            const fs = require("node:fs");
+            const [outPath, errPath, tracePath, pattern] = process.argv.slice(1);
+            const fail = (msg) => { console.error(msg); process.exit(1); };
+            const { apiKey } = JSON.parse(fs.readFileSync("/opt/task/model-config.json", "utf8"));
+            if (typeof apiKey !== "string" || !apiKey) fail("missing apiKey");
+            const out = fs.readFileSync(outPath, "utf8"), err = fs.readFileSync(errPath, "utf8");
+            const trace = fs.readFileSync(tracePath, "utf8"), forbidden = new RegExp(pattern);
+            for (const [name, text] of [["stdout", out], ["stderr", err], ["trace", trace]]) {
+                if (forbidden.test(text)) fail(`${name} matched forbidden pattern`);
+                if (text.includes(apiKey)) fail(`${name} leaked apiKey`);
+            }
+            const line = out.replace(/\n$/, "");
+            if (!line || /[\r\n]/.test(line)) fail("stdout must be a single line");
+            let res;
+            try { res = JSON.parse(line); } catch { fail("stdout is not valid JSON"); }
+            if (!res || res.ok !== true || res.reason !== null || res.settled !== true ||
+                res.aborted !== false || res.piExitCode !== 0) fail("unexpected stdout JSON");
+            const body = trace.replace(/\n$/, "");
+            if (!body) fail("trace is empty");
+            for (const row of body.split("\n")) {
+                try { JSON.parse(row); } catch { fail("trace contains invalid JSON line"); }
+            }
+        '
+    done
+done
 
 if [ -n "$failed" ]; then
     echo "RESULT: FAIL$failed"
