@@ -12,18 +12,17 @@ export type ModelConfig = {
 
 export function readModelConfig(path: string): ModelConfig {
   let raw: string;
-  try { raw = readFileSync(path, "utf8"); } catch { throw new Error("无法读取模型配置"); }
+  try { raw = readFileSync(path, "utf8"); } catch { throw new Error("failed to read model config"); }
   let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { throw new Error("模型配置不是合法 JSON"); }
+  try { parsed = JSON.parse(raw); } catch { throw new Error("model config is not valid JSON"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error("模型配置必须是 JSON 对象");
+    throw new Error("model config must be a JSON object");
   }
   const fields = ["provider", "model", "baseUrl", "api", "apiKey"] as const;
   const record = parsed as Record<string, unknown>;
   const invalid = fields.filter((key) => typeof record[key] !== "string" || !record[key]);
-  if (invalid.length > 0) throw new Error(`模型配置字段无效: ${invalid.join(", ")}`);
-  const { provider, model, baseUrl, api, apiKey } = parsed as ModelConfig;
-  return { provider, model, baseUrl, api, apiKey };
+  if (invalid.length > 0) throw new Error(`invalid model config fields: ${invalid.join(", ")}`);
+  return parsed as ModelConfig;
 }
 
 export function createIsolation(config: ModelConfig): { root: string; env: NodeJS.ProcessEnv } {
@@ -31,7 +30,8 @@ export function createIsolation(config: ModelConfig): { root: string; env: NodeJ
   const models = { providers: { [provider]: { baseUrl, api, apiKey, models: [{ id: model }] } } };
   const settings = { defaultProvider: provider, defaultModel: model, enableInstallTelemetry: false };
   const root = mkdtempSync(resolve(tmpdir(), "astesia-pi-"));
-  const agentDir = join(root, "agent"), tmpDir = join(root, "tmp");
+  const agentDir = join(root, "agent");
+  const tmpDir = join(root, "tmp");
   try {
     mkdirSync(agentDir, { mode: 0o700 });
     mkdirSync(tmpDir, { mode: 0o700 });

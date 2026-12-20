@@ -1,10 +1,22 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createInterface } from "node:readline";
 
 const scenario = process.env.FAKE_PI_SCENARIO;
+if (scenario === "boot") {
+  writeSync(2, "PI-BOOT-ERR\n");
+  process.exit(2);
+}
+
 const send = (event) => process.stdout.write(`${JSON.stringify(event)}\n`);
 const emit = (events) => events.forEach(send);
+function emitWithEof(events) {
+  process.stdin.once("end", () => send({ type: "eof" }));
+  emit(events);
+}
+const writeSteps = () => writeSync(1, [1, 2, 3].map((n) => `${JSON.stringify({ type: "step", n })}\n`).join(""));
+const hang = () => setInterval(send, 100, { type: "tick" });
 const started = { type: "response", command: "prompt", success: true, data: { disposition: "started" } };
 const settled = { type: "agent_settled", aborted: false };
 const assistant = (stopReason) => ({ type: "message_end", message: { role: "assistant", stopReason } });
@@ -20,20 +32,16 @@ if (process.env.FAKE_PI_RECORD) {
   }));
 }
 
-const scriptedEvents = {
-  ok: [started, assistant("stop"), settled],
-  "retry-fail": [{ type: "auto_retry_end", success: false }, assistant("error"), settled],
-  aborted: [...toolEvents, { type: "agent_settled", aborted: true }],
-  "assistant-error": [assistant("error"), settled],
-  "assistant-aborted": [assistant("aborted"), settled],
-  rejected: [{ type: "response", command: "prompt", success: false }],
-  handled: [{ type: "response", command: "prompt", success: true, data: { disposition: "handled" } }],
-};
-
-function play(line) {
-  if (scenario === "echo") {
-    emit([{ type: "echo", line }, started, settled]);
-  } else if (scenario === "frames") {
+const scenarios = {
+  ok: () => emit([started, assistant("stop"), settled]),
+  "retry-fail": () => emit([{ type: "auto_retry_end", success: false }, assistant("error"), settled]),
+  aborted: () => emit([...toolEvents, { type: "agent_settled", aborted: true }]),
+  "assistant-error": () => emit([assistant("error"), settled]),
+  "assistant-aborted": () => emit([assistant("aborted"), settled]),
+  rejected: () => emitWithEof([{ type: "response", command: "prompt", success: false }]),
+  handled: () => emitWithEof([{ ...started, data: { disposition: "handled" } }]),
+  echo: (line) => emitWithEof([{ type: "echo", line }, started, settled]),
+  frames() {
     const first = Buffer.from(`${JSON.stringify({ type: "frame", text: "中文" })}\n`);
     const mid = first.indexOf(0xe4) + 1;
     process.stderr.write("PI-STDERR-MARK\n");
@@ -43,42 +51,41 @@ function play(line) {
       process.stdout.write(`${JSON.stringify({ type: "frame", text: "crlf" })}\r\n\n`);
       emit([{ type: "frame", text: "a\u2028b\u2029c" }, settled]);
     }, 10);
-  } else if (scenario === "retry-ok") {
-    emit([...toolEvents, assistant("error"), { type: "agent_end", willRetry: true }]);
+  },
+  "retry-ok"() {
+    emitWithEof([...toolEvents, assistant("error"), { type: "agent_end", willRetry: true }]);
     setTimeout(() => {
       emit([{ type: "auto_retry_start" }, assistant("stop"), { type: "auto_retry_end", success: true }]);
       send({ type: "agent_end", willRetry: false });
       setTimeout(() => send(settled), 10);
     }, 10);
-  } else if (scenario === "crash" || scenario === "killed") {
-    writeSync(1, [1, 2, 3].map((n) => `${JSON.stringify({ type: "step", n })}\n`).join(""));
-    if (scenario === "killed") return process.kill(process.pid, "SIGKILL");
+  },
+  crash() {
+    writeSteps();
     writeSync(1, '{"type":"residual","partial":');
     process.exit(9);
-  } else if (scenario === "stubborn") {
+  },
+  killed() {
+    writeSteps();
+    process.kill(process.pid, "SIGKILL");
+  },
+  stubborn() {
     process.on("SIGTERM", () => send({ type: "signal", signal: "SIGTERM" }));
     send(settled);
     setInterval(() => {}, 1000);
-  } else if (scenario === "hang" || scenario === "hang-ignore") {
-    if (scenario === "hang-ignore") process.on("SIGTERM", () => {});
-    setInterval(send, 100, { type: "tick" });
-  } else if (scenario === "exit-3") {
+  },
+  hang,
+  "hang-ignore"() {
+    process.on("SIGTERM", () => {});
+    hang();
+  },
+  "exit-3"() {
     emit([assistant("stop"), settled]);
-    process.stderr.write(`PI-STDERR-HEAD${"x".repeat(8200)}sk-test-apikey-0001 PI-STDERR-TAIL\n`);
+    const padding = " PI-STDERR-TAIL\n".padStart(8192 - "apikey-0001".length, "x");
+    process.stderr.write("PI-STDERR-HEAD\nsk-test-");
+    process.stderr.write(`apikey-0001${padding}`);
     process.exitCode = 3;
-  } else emit(scriptedEvents[scenario]);
-}
+  },
+};
 
-if (scenario === "boot") {
-  writeSync(2, "PI-BOOT-ERR\n");
-  process.exit(2);
-}
-
-let buf = "";
-process.stdin.setEncoding("utf8").on("data", function read(chunk) {
-  const nl = (buf += chunk).indexOf("\n");
-  if (nl === -1) return;
-  process.stdin.off("data", read);
-  play(buf.slice(0, nl));
-});
-if (["echo", "retry-ok", "rejected", "handled"].includes(scenario)) process.stdin.on("end", () => send({ type: "eof" }));
+createInterface({ input: process.stdin }).once("line", scenarios[scenario]);

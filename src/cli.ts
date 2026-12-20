@@ -1,10 +1,8 @@
 import { closeSync, fsyncSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { createIsolation, readModelConfig } from "./isolation.ts";
-import type { ModelConfig } from "./isolation.ts";
-import { failureReason, runPi } from "./pi-rpc.ts";
-import type { FailureReason, PiRunResult } from "./pi-rpc.ts";
+import { createIsolation, readModelConfig, type ModelConfig } from "./isolation.ts";
+import { failureReason, runPi, type PiRunResult } from "./pi-rpc.ts";
 
 const USAGE = "usage: node src/cli.ts --workspace <dir> --prompt <file> --trace <file> --model-config <file> [--pi <path>]";
 
@@ -48,52 +46,58 @@ function writeDiagnostic(message: string, apiKey?: string): void {
   process.stderr.write(lines.map((line) => `pi-driver: ${line}\n`).join(""));
 }
 
-async function main(): Promise<0 | 1 | 2> {
-  let inputs: CliInputs;
-  let config: ModelConfig | undefined;
-  let traceFd: number;
-  try {
-    inputs = parseInputs(process.argv.slice(2));
-    config = readModelConfig(inputs.modelConfigPath);
-    traceFd = openSync(inputs.tracePath, "w");
-  } catch (error) {
-    writeDiagnostic(error instanceof Error ? error.message : String(error), config?.apiKey);
-    writeDiagnostic(USAGE, config?.apiKey);
-    return 2;
-  }
-
-  const { workspace, promptText, piPath, tracePath } = inputs;
+async function runIsolated({ piPath, workspace, promptText }: CliInputs, config: ModelConfig, traceFd: number) {
   const { apiKey } = config;
   const controller = new AbortController();
   const interrupt = (signal: NodeJS.Signals) => {
     controller.abort(signal);
     writeDiagnostic(`received ${signal}, stopping pi`, apiKey);
   };
-
-  let root: string | undefined;
-  let result: PiRunResult;
-  let reason: FailureReason | null;
+  const { root, env } = createIsolation(config);
   try {
-    const isolation = createIsolation(config);
-    root = isolation.root;
     process.on("SIGINT", interrupt);
     process.on("SIGTERM", interrupt);
-    result = await runPi({
-      piPath, workspace, env: isolation.env, promptText, traceFd, signal: controller.signal,
-    });
-    reason = failureReason(result);
-    fsyncSync(traceFd);
+    return await runPi({ piPath, workspace, env, apiKey, promptText, traceFd, signal: controller.signal });
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
-    closeSync(traceFd);
-    if (root) rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+async function main(): Promise<0 | 1 | 2> {
+  let inputs: CliInputs;
+  let config: ModelConfig;
+  let traceFd: number;
+  try {
+    inputs = parseInputs(process.argv.slice(2));
+    config = readModelConfig(inputs.modelConfigPath);
+    traceFd = openSync(inputs.tracePath, "w");
+  } catch (error) {
+    writeDiagnostic(error instanceof Error ? error.message : String(error));
+    writeDiagnostic(USAGE);
+    return 2;
   }
 
+  const { apiKey } = config;
+  let result: PiRunResult;
+  try {
+    try {
+      result = await runIsolated(inputs, config, traceFd);
+      fsyncSync(traceFd);
+    } finally {
+      closeSync(traceFd);
+    }
+  } catch (error) {
+    writeDiagnostic(error instanceof Error ? error.message : String(error), apiKey);
+    return 1;
+  }
+
+  const reason = failureReason(result);
   const ok = reason === null;
   const { settled, aborted, exitCode, signal, durationMs, detail, stderrTail } = result;
   process.stdout.write(JSON.stringify({
-    ok, reason, settled, aborted, piExitCode: exitCode, piSignal: signal, durationMs, tracePath,
+    ok, reason, settled, aborted, piExitCode: exitCode, piSignal: signal, durationMs, tracePath: inputs.tracePath,
   }) + "\n");
   if (!ok) {
     writeDiagnostic(`run failed: ${reason}${detail ? ": " + detail : ""}`, apiKey);
