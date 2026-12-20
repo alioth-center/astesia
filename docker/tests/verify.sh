@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: docker/tests/verify.sh (no arguments, any working directory)
+# Usage: docker/tests/verify.sh [extra docker build arguments...] (any working directory)
 # Requires Bash 3.2+, POSIX tools and Docker with BuildKit and linux/amd64 support.
 # The build needs network access. All checks run offline.
 # Prints PASS/FAIL per check and a final RESULT. Exits 0 on success, 1 on failure,
@@ -46,7 +46,7 @@ check() {
     esac
 }
 
-if ! docker build --platform linux/amd64 -t "$image" "$repo_root"; then
+if ! docker build --platform linux/amd64 -t "$image" "$repo_root" "$@"; then
     echo 'FAIL AC-8 build image'
     echo 'RESULT: FAIL AC-8'
     exit 1
@@ -57,7 +57,8 @@ task_vol=$(docker volume create --label "$label" "$prefix-task")
 workspace_vol=$(docker volume create --label "$label" "$prefix-workspace")
 out_vol=$(docker volume create --label "$label" "$prefix-out")
 seed=$(docker create --network none --label "$label" -v "$task_vol:/opt/task" "$image") &&
-    docker cp "$repo_root/docker/tests/fixtures/." "$seed:/opt/task/"
+    docker cp "$repo_root/docker/tests/fixtures/." "$seed:/opt/task/" &&
+    docker cp "$repo_root/test/fixtures/fake-pi.mjs" "$seed:/opt/task/fake-pi.mjs"
 
 check AC-1 'node version >= 22.19' drun "$image" sh -c '
     v=$(node --version) || exit 1
@@ -223,6 +224,8 @@ check AC-7 'pi rpc get_state succeeds without forbidden errors' drun "$image" sh
     });
     if (!ok) { console.error("missing valid get_state success line"); process.exit(1); }
 '
+
+# TODO(skeleton): M1 - add DRIVER-1 and DRIVER-2 offline smoke checks
 
 if [ -n "$failed" ]; then
     echo "RESULT: FAIL$failed"

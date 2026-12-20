@@ -1,2 +1,3 @@
-# The base image needs no files from the host.
 *
+!package.json
+!src/**
