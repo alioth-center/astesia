@@ -63,19 +63,13 @@ jobs:
         run: |
           set -euo pipefail
 
-          short_sha="sha-${GITHUB_SHA:0:7}"
-          if [[ ! "$short_sha" =~ ^sha-[0-9a-f]{7}$ ]]; then
-            echo "invalid short SHA tag: $short_sha" >&2
-            exit 1
-          fi
-
-          tags=("$short_sha")
-          if [[ "$GITHUB_REF_TYPE" == "branch" && "$GITHUB_REF_NAME" == "main" ]]; then
-            tags+=("main")
-          elif [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF_TYPE" == "tag" ]]; then
+          tags=("sha-${GITHUB_SHA:0:7}")
+          if [[ $GITHUB_REF_TYPE == branch && $GITHUB_REF_NAME == main ]]; then
+            tags+=(main)
+          elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
             tags+=("$GITHUB_REF_NAME")
-            if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              tags+=("latest")
+            if [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              tags+=(latest)
             fi
           fi
 
@@ -84,26 +78,18 @@ jobs:
           done
 
           printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-
-          digest=""
           for t in "${tags[@]}"; do
-            if ! output="$(docker push "${IMAGE}:${t}" 2>&1)"; then
-              printf '%s\n' "$output" >&2
+            if ! output=$(docker push "${IMAGE}:${t}" 2>&1) ||
+               [[ ! $output =~ digest:[[:space:]]+(sha256:[0-9a-f]{64})([[:space:]]|$) ]]; then
+              printf 'Push failed or digest missing for %s:%s\n%s\n' "$IMAGE" "$t" "$output" >&2
               exit 1
             fi
-            printf '%s\n' "$output"
-            if [[ ! "$output" =~ digest:[[:space:]]+(sha256:[0-9a-f]{64})([[:space:]]|$) ]]; then
-              echo "missing image digest in docker push output for ${IMAGE}:${t}" >&2
-              exit 1
-            fi
-            digest="${BASH_REMATCH[1]}"
+            digest=${BASH_REMATCH[1]}
           done
 
           {
-            echo "### Published Image"
-            echo ""
-            echo "- Digest: \`${IMAGE}@${digest}\`"
+            printf '### Published image\n\n- `%s@%s`\n' "$IMAGE" "$digest"
             for t in "${tags[@]}"; do
-              echo "- Tag: \`${IMAGE}:${t}\`"
+              printf -- '- `%s:%s`\n' "$IMAGE" "$t"
             done
           } | tee -a "$GITHUB_STEP_SUMMARY"
