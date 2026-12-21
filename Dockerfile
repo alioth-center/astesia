@@ -11,6 +11,12 @@ RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent@1.10.0 \
 RUN mkdir -p /var/lib/pi-agent /var/tmp/pi /out /opt/task /workspace \
     && chmod 1777 /var/lib/pi-agent /var/tmp/pi /out
 
+COPY package.json /opt/astesia/package.json
+COPY src /opt/astesia/src
+RUN chmod -R u=rwX,go=rX /opt/astesia \
+    && printf '%s\n' '#!/bin/sh' 'exec node /opt/astesia/src/cli.ts "$@"' > /usr/local/bin/astesia-driver \
+    && chmod 0755 /usr/local/bin/astesia-driver
+
 ENV PI_OFFLINE=1 \
     PI_SKIP_VERSION_CHECK=1 \
     PI_CODING_AGENT_DIR=/var/lib/pi-agent \

@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: >-
+          docker/tests/verify.sh --provenance=false
+          --label org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          --label org.opencontainers.image.revision=${{ github.sha }}
+      - if: github.event_name != 'pull_request'
+        run: docker save astesia-task-base:verify -o verified-image.tar
+      - if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-image
+          path: verified-image.tar
+          overwrite: true
+          retention-days: 1
+
+  publish:
+    needs: verify
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-image
+      - run: docker load -i verified-image.tar
+      - name: Tag and push image to GHCR
+        env:
+          IMAGE: ghcr.io/alioth-center/astesia
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          tags=("sha-${GITHUB_SHA:0:7}")
+          if [[ $GITHUB_REF_TYPE == branch && $GITHUB_REF_NAME == main ]]; then
+            tags+=(main)
+          elif [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_TYPE == tag ]]; then
+            tags+=("$GITHUB_REF_NAME")
+            if [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              tags+=(latest)
+            fi
+          fi
+
+          for t in "${tags[@]}"; do
+            docker tag astesia-task-base:verify "${IMAGE}:${t}"
+          done
+
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          for t in "${tags[@]}"; do
+            if ! output=$(docker push "${IMAGE}:${t}" 2>&1) ||
+               [[ ! $output =~ digest:[[:space:]]+(sha256:[0-9a-f]{64})([[:space:]]|$) ]]; then
+              printf 'Push failed or digest missing for %s:%s\n%s\n' "$IMAGE" "$t" "$output" >&2
+              exit 1
+            fi
+            digest=${BASH_REMATCH[1]}
+          done
+
+          {
+            printf '### Published image\n\n- `%s@%s`\n' "$IMAGE" "$digest"
+            for t in "${tags[@]}"; do
+              printf -- '- `%s:%s`\n' "$IMAGE" "$t"
+            done
+          } | tee -a "$GITHUB_STEP_SUMMARY"

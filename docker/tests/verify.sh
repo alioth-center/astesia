@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: docker/tests/verify.sh (no arguments, any working directory)
+# Usage: docker/tests/verify.sh [extra docker build arguments...] (any working directory)
 # Requires Bash 3.2+, POSIX tools and Docker with BuildKit and linux/amd64 support.
 # The build needs network access. All checks run offline.
 # Prints PASS/FAIL per check and a final RESULT. Exits 0 on success, 1 on failure,
@@ -46,7 +46,7 @@ check() {
     esac
 }
 
-if ! docker build --platform linux/amd64 -t "$image" "$repo_root"; then
+if ! docker build --platform linux/amd64 -t "$image" "$repo_root" "$@"; then
     echo 'FAIL AC-8 build image'
     echo 'RESULT: FAIL AC-8'
     exit 1
@@ -57,7 +57,8 @@ task_vol=$(docker volume create --label "$label" "$prefix-task")
 workspace_vol=$(docker volume create --label "$label" "$prefix-workspace")
 out_vol=$(docker volume create --label "$label" "$prefix-out")
 seed=$(docker create --network none --label "$label" -v "$task_vol:/opt/task" "$image") &&
-    docker cp "$repo_root/docker/tests/fixtures/." "$seed:/opt/task/"
+    docker cp "$repo_root/docker/tests/fixtures/." "$seed:/opt/task/" &&
+    docker cp "$repo_root/test/fixtures/fake-pi.mjs" "$seed:/opt/task/fake-pi.mjs"
 
 check AC-1 'node version >= 22.19' drun "$image" sh -c '
     v=$(node --version) || exit 1
@@ -223,6 +224,48 @@ check AC-7 'pi rpc get_state succeeds without forbidden errors' drun "$image" sh
     });
     if (!ok) { console.error("missing valid get_state success line"); process.exit(1); }
 '
+
+for user in node 1001:1001; do
+    check DRIVER-1 "bundled driver is read-only ($user)" drun --user "$user" "$image" sh -exc '
+        [ "$(command -v astesia-driver)" = /usr/local/bin/astesia-driver ]
+        [ "$(ls -A /opt/astesia)" = "$(printf "package.json\nsrc")" ]
+        [ "$(ls -A /opt/astesia/src)" = "$(printf "cli.ts\nisolation.ts\npi-rpc.ts")" ]
+        writable=$(find /opt/astesia /usr/local/bin/astesia-driver -writable)
+        [ -z "$writable" ]
+    '
+    for entry in astesia-driver 'node /opt/astesia/src/cli.ts'; do
+        check DRIVER-2 "driver runs offline ($user, $entry)" drun --user "$user" -e FAKE_PI_SCENARIO=ok \
+            -v "$workspace_vol:/workspace:ro" -v "$task_vol:/opt/task:ro" -v "$out_vol:/out" \
+            "$image" sh -ec '
+            pattern=$2; validator=$3; set -- $1
+            trace="/out/driver-$(id -u)-$1.jsonl"
+            out="$TMPDIR/run.out"; err="$TMPDIR/run.err"
+            rc=0
+            "$@" >"$out" 2>"$err" || rc=$?
+            [ "$rc" -eq 2 ] && [ ! -s "$out" ] && grep -qF "usage:" "$err" ||
+                { echo "unexpected missing-argument response (exit $rc)"; cat "$out" "$err"; exit 1; }
+            "$@" --workspace /workspace --prompt /opt/task/prompt.txt --trace "$trace" \
+                --model-config /opt/task/model-config.json --pi /opt/task/fake-pi.mjs \
+                >"$out" 2>"$err" || { echo "driver exited $?"; cat "$out" "$err"; exit 1; }
+            node -e "$validator" "$pattern" "$trace" "$out" "$err"
+        ' sh "$entry" "$forbidden" '
+            const assert = require("node:assert/strict");
+            const { readFileSync, readdirSync } = require("node:fs");
+            const [pattern, tracePath, stdout, stderr] = process.argv.slice(1);
+            const [out, err, trace] = [stdout, stderr, tracePath].map(path => readFileSync(path, "utf8"));
+            const text = [out, err, trace].join("\n");
+            assert(!text.includes(require("/opt/task/model-config.json").apiKey), "leaked apiKey");
+            assert(!new RegExp(pattern).test(text), "permission or network error");
+            assert(/^[^\r\n]+\n?$/.test(out) && !err, "expected one stdout line and empty stderr");
+            assert.partialDeepStrictEqual(JSON.parse(out), {
+                ok: true, reason: null, settled: true, aborted: false, piExitCode: 0, tracePath,
+            });
+            for (const line of trace.replace(/\n$/, "").split("\n")) JSON.parse(line);
+            assert(!readdirSync("/var/tmp/pi").some(name => name.startsWith("astesia-pi-")), "isolation not cleaned");
+            assert.equal(readdirSync("/workspace").length, 0, "workspace not empty");
+        '
+    done
+done
 
 if [ -n "$failed" ]; then
     echo "RESULT: FAIL$failed"

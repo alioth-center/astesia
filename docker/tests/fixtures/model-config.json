@@ -1,1 +1,1 @@
-{}
+{"provider":"offline","model":"fake","baseUrl":"http://127.0.0.1:1","api":"openai-completions","apiKey":"sk-verify-fake-apikey-0001"}
